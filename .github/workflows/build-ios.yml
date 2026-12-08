@@ -1,0 +1,84 @@
+# Builds the VisionClaude iPhone app on GitHub's free Mac computers, so you don't need a Mac.
+# Output: an unsigned ClaudeVision.ipa (download it from the run's "Artifacts" box).
+# Install it on your iPhone from Windows with Sideloadly, which signs it with your free Apple ID.
+#
+# Run it: your repo on GitHub > Actions > "Build iPhone app" > Run workflow.
+
+name: Build iPhone app
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Bundle ID (unique to you, e.g. com.yourname.visionclaude). Use the SAME one in Sideloadly."
+        required: true
+        default: "com.cireratheo.visionclaude"
+      team_id:
+        description: "Optional: your Apple Team ID (10 characters). Leave blank unless glasses registration fails."
+        required: false
+        default: ""
+  push:
+    paths:
+      - "ClaudeVision/ios/**"
+      - ".github/workflows/build-ios.yml"
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the newest Xcode 26 (Meta's SDK needs 26.4+)
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app | grep -v beta | sort -V | tail -1)
+          echo "Using $XC"
+          sudo xcode-select -s "$XC"
+          xcodebuild -version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Write build settings
+        env:
+          BUNDLE_ID: ${{ github.event.inputs.bundle_id || 'com.cireratheo.visionclaude' }}
+          TEAM_ID: ${{ github.event.inputs.team_id || '' }}
+        run: |
+          if ! [[ "$BUNDLE_ID" =~ ^[A-Za-z0-9.-]+$ ]]; then echo "Bad bundle ID: $BUNDLE_ID"; exit 1; fi
+          if [[ -n "$TEAM_ID" ]] && ! [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then echo "Bad Team ID: $TEAM_ID"; exit 1; fi
+          {
+            echo "// Written by the GitHub build"
+            echo "PRODUCT_BUNDLE_IDENTIFIER = $BUNDLE_ID"
+            echo "DEVELOPMENT_TEAM = $TEAM_ID"
+          } > ClaudeVision/ios/Config/Local.xcconfig
+          cat ClaudeVision/ios/Config/Local.xcconfig
+
+      - name: Generate the Xcode project
+        working-directory: ClaudeVision/ios
+        run: xcodegen generate
+
+      - name: Build (unsigned; Sideloadly signs it on your PC)
+        working-directory: ClaudeVision/ios
+        run: |
+          set -o pipefail
+          xcodebuild -project ClaudeVision.xcodeproj -scheme ClaudeVision \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            -skipPackagePluginValidation -skipMacroValidation \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            build | tail -40
+
+      - name: Package as .ipa
+        working-directory: ClaudeVision/ios
+        run: |
+          APP=build/Build/Products/Release-iphoneos/ClaudeVision.app
+          test -d "$APP" || { echo "App not found"; exit 1; }
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          zip -qry ClaudeVision.ipa Payload
+          ls -lh ClaudeVision.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ClaudeVision-ipa
+          path: ClaudeVision/ios/ClaudeVision.ipa
+          retention-days: 30

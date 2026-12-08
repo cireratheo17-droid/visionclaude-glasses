@@ -1,0 +1,606 @@
+#!/usr/bin/env bun
+/**
+ * VisionClaude Channel for Claude Code.
+ *
+ * Bridges an iOS app (camera + voice + Meta Ray-Ban glasses) into a running
+ * Claude Code session via the MCP channel contract. Messages from the phone
+ * arrive over WebSocket/HTTP and are pushed as channel notifications. Claude
+ * replies via the reply tool, which forwards back to the iOS app.
+ *
+ * Supports:
+ *  - Text messages (voice transcriptions)
+ *  - Image uploads (camera frames, glasses frames)
+ *  - Voice + image combo (describe what I see)
+ *  - File attachments
+ *  - ElevenLabs TTS for voice responses
+ */
+
+import { Server } from '@modelcontextprotocol/sdk/server/index.js'
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
+import {
+  ListToolsRequestSchema,
+  CallToolRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js'
+import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, readdirSync, unlinkSync } from 'fs'
+import { homedir, networkInterfaces } from 'os'
+import { join, extname } from 'path'
+import { timingSafeEqual } from 'crypto'
+import type { ServerWebSocket } from 'bun'
+
+// ── Config ──────────────────────────────────────────────────────────────────
+const PORT = Number(process.env.VISIONCLAUDE_PORT ?? 18790)
+const STATE_DIR = join(homedir(), '.claude', 'channels', 'visionclaude')
+const INBOX_DIR = join(STATE_DIR, 'inbox')    // images from phone
+const OUTBOX_DIR = join(STATE_DIR, 'outbox')  // files from Claude
+const ENV_FILE = join(STATE_DIR, '.env')
+const IS_MAC = process.platform === 'darwin'
+const IS_WINDOWS = process.platform === 'win32'
+// Photos from the glasses and TTS audio are deleted after this long (privacy + disk space).
+const KEEP_FILES_HOURS = Number(process.env.VISIONCLAUDE_KEEP_HOURS ?? 24)
+
+// Load .env for ElevenLabs key
+try {
+  for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
+    const m = line.match(/^(\w+)=(.*)$/)
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
+  }
+} catch {}
+
+let ELEVENLABS_KEY = process.env.ELEVENLABS_API_KEY ?? ''
+const ELEVENLABS_VOICE = process.env.ELEVENLABS_VOICE_ID ?? 'XB0fDUnXU5powFXDhCwa' // Charlotte
+const ELEVENLABS_MODEL = 'eleven_flash_v2_5'
+
+// ── Auth ──────────────────────────────────────────────────────────────────
+// Generate a random token on first run, save it, reuse on restarts
+function loadOrCreateToken(): string {
+  const tokenFile = join(STATE_DIR, '.channel-token')
+  try {
+    const existing = readFileSync(tokenFile, 'utf8').trim()
+    if (existing.length >= 16) return existing
+  } catch {}
+  // Generate a 32-char hex token
+  const token = Array.from(crypto.getRandomValues(new Uint8Array(16)))
+    .map(b => b.toString(16).padStart(2, '0'))
+    .join('')
+  mkdirSync(STATE_DIR, { recursive: true })
+  writeFileSync(tokenFile, token, { mode: 0o600 })
+  return token
+}
+const CHANNEL_TOKEN = process.env.VISIONCLAUDE_TOKEN ?? loadOrCreateToken()
+
+function tokenMatches(candidate: string | null | undefined): boolean {
+  if (!candidate) return false
+  const a = Buffer.from(candidate.trim())
+  const b = Buffer.from(CHANNEL_TOKEN)
+  return a.length === b.length && timingSafeEqual(a, b)  // constant time: no guessing by timing
+}
+
+function checkAuth(req: Request): boolean {
+  // Check Authorization header: "Bearer <token>"
+  const authHeader = req.headers.get('authorization') ?? ''
+  if (authHeader.startsWith('Bearer ') && tokenMatches(authHeader.slice(7))) return true
+  // Check query param: ?token=<token>
+  return tokenMatches(new URL(req.url).searchParams.get('token'))
+}
+
+// ── Network addresses ─────────────────────────────────────────────────────
+// Tailscale (100.64.0.0/10) first: it works from anywhere, home Wi-Fi or cellular.
+// Then normal home-network addresses. Virtual adapters (WSL, Hyper-V, Docker, VirtualBox)
+// come last: the phone can never reach those, and on Windows they often show up first.
+function classifyIp(ip: string, ifName: string): { kind: 'tailscale' | 'lan' | 'virtual'; rank: number } {
+  const [a, b] = ip.split('.').map(Number)
+  if (a === 100 && b >= 64 && b <= 127) return { kind: 'tailscale', rank: 0 }
+  if (/vethernet|wsl|hyper-v|virtualbox|vmware|docker|vbox|loopback/i.test(ifName)) return { kind: 'virtual', rank: 3 }
+  if (a === 192 && b === 168) return { kind: 'lan', rank: 1 }
+  if (a === 10) return { kind: 'lan', rank: 1 }
+  if (a === 172 && b >= 16 && b <= 31) return { kind: 'lan', rank: 2 }
+  return { kind: 'lan', rank: 2 }
+}
+
+function localAddresses() {
+  const nets = networkInterfaces()
+  const out: { ip: string; iface: string; kind: string; rank: number }[] = []
+  for (const name of Object.keys(nets)) {
+    for (const net of nets[name] ?? []) {
+      if (net.family === 'IPv4' && !net.internal) out.push({ ip: net.address, iface: name, ...classifyIp(net.address, name) })
+    }
+  }
+  return out.sort((x, y) => x.rank - y.rank)
+}
+
+// ── Old file cleanup ────────────────────────────────────────────────────────
+function cleanOldFiles() {
+  const cutoff = Date.now() - KEEP_FILES_HOURS * 3600_000
+  for (const dir of [INBOX_DIR, OUTBOX_DIR]) {
+    let names: string[] = []
+    try { names = readdirSync(dir) } catch { continue }
+    for (const n of names) {
+      try {
+        const p = join(dir, n)
+        if (statSync(p).mtimeMs < cutoff) unlinkSync(p)
+      } catch {}
+    }
+  }
+}
+
+function unauthorized(): Response {
+  return Response.json(
+    { error: 'unauthorized', hint: 'Set the channel token in iOS app Settings → Channel Token' },
+    { status: 401 }
+  )
+}
+
+// ── Types ───────────────────────────────────────────────────────────────────
+type WireOut =
+  | { type: 'reply'; id: string; text: string; audio_url?: string }
+  | { type: 'status'; status: string }
+  | { type: 'thinking'; text: string }
+
+const clients = new Set<ServerWebSocket<unknown>>()
+let seq = 0
+
+// Activity log (last 50 messages)
+type ActivityEntry = { ts: string; direction: 'in' | 'out'; source: string; text: string; hasImage?: boolean }
+const activityLog: ActivityEntry[] = []
+function logActivity(entry: ActivityEntry) {
+  activityLog.unshift(entry)
+  if (activityLog.length > 50) activityLog.length = 50
+}
+
+function nextId() { return `vc${Date.now()}-${++seq}` }
+
+function broadcast(m: WireOut) {
+  const data = JSON.stringify(m)
+  for (const ws of clients) if (ws.readyState === 1) ws.send(data)
+}
+
+function log(msg: string) {
+  process.stderr.write(`[visionclaude] ${msg}\n`)
+}
+
+// ── ElevenLabs TTS ──────────────────────────────────────────────────────────
+async function generateTTS(text: string): Promise<string | undefined> {
+  if (!ELEVENLABS_KEY) return undefined
+  try {
+    const resp = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'xi-api-key': ELEVENLABS_KEY,
+        },
+        body: JSON.stringify({
+          text: text.slice(0, 2000),
+          model_id: ELEVENLABS_MODEL,
+          voice_settings: { stability: 0.5, similarity_boost: 0.75 },
+        }),
+      }
+    )
+    if (!resp.ok) {
+      log(`TTS error: ${resp.status}`)
+      return undefined
+    }
+    mkdirSync(OUTBOX_DIR, { recursive: true })
+    const buf = Buffer.from(await resp.arrayBuffer())
+    const name = `tts-${Date.now()}.mp3`
+    writeFileSync(join(OUTBOX_DIR, name), buf)
+    return `/files/${name}`
+  } catch (e) {
+    log(`TTS error: ${e}`)
+    return undefined
+  }
+}
+
+// ── MCP Channel Server ──────────────────────────────────────────────────────
+const mcp = new Server(
+  { name: 'visionclaude', version: '1.0.0' },
+  {
+    capabilities: {
+      tools: {},
+      experimental: { 'claude/channel': {} },
+    },
+    instructions: [
+      'VisionClaude bridges an iOS app with camera, voice, and Meta Ray-Ban glasses.',
+      '',
+      'Messages arrive as <channel source="visionclaude" ...>.',
+      'If the tag has a file_path attribute, Read that file — it is an image from the phone camera or glasses.',
+      '',
+      'IMPORTANT VISION INSTRUCTIONS:',
+      '- When an image is attached, ALWAYS describe what you see with high specificity.',
+      '- Read all visible text exactly (signs, screens, labels, brands, prices).',
+      '- Use proper nouns: "silver MacBook Pro" not "a laptop", "iPhone 15 Pro" not "a phone".',
+      '- Note spatial relationships: "to the left of", "behind the", "on top of".',
+      '- Be conversational — the user is wearing glasses or holding a phone, speak naturally.',
+      '',
+      'Reply ONLY through the reply tool — your transcript output never reaches the iOS app.',
+      'Keep replies concise (1-3 sentences) for voice responses unless asked for detail.',
+      `The iOS app connects via WebSocket at ws://localhost:${PORT}/ws.`,
+    ].join('\n'),
+  },
+)
+
+// ── Tools: reply + reply_with_voice ─────────────────────────────────────────
+mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
+  tools: [
+    {
+      name: 'reply',
+      description: 'Send a text reply to the VisionClaude iOS app. If ElevenLabs is configured, TTS audio is generated automatically.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          text: { type: 'string', description: 'The reply text' },
+          reply_to: { type: 'string', description: 'Message ID to reply to (optional)' },
+          files: { type: 'array', items: { type: 'string' }, description: 'File paths to attach' },
+        },
+        required: ['text'],
+      },
+    },
+    {
+      name: 'edit_message',
+      description: 'Edit a previously sent reply.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          message_id: { type: 'string' },
+          text: { type: 'string' },
+        },
+        required: ['message_id', 'text'],
+      },
+    },
+  ],
+}))
+
+mcp.setRequestHandler(CallToolRequestSchema, async req => {
+  const args = (req.params.arguments ?? {}) as Record<string, unknown>
+  try {
+    switch (req.params.name) {
+      case 'reply': {
+        const text = typeof args.text === 'string' ? args.text : String(args.text ?? '')
+        if (!text.trim()) throw new Error('text is required')
+        const id = nextId()
+
+        // Generate TTS audio in parallel
+        const audioPromise = generateTTS(text)
+
+        // Handle file attachments
+        const files = Array.isArray(args.files) ? (args.files as string[]) : []
+        if (typeof files[0] === 'string' && files[0]) {
+          mkdirSync(OUTBOX_DIR, { recursive: true })
+          const ext = extname(files[0]).toLowerCase()
+          const out = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`
+          copyFileSync(files[0], join(OUTBOX_DIR, out))
+        }
+
+        const audioUrl = await audioPromise
+        broadcast({ type: 'reply', id, text, audio_url: audioUrl })
+        logActivity({ ts: new Date().toISOString(), direction: 'out', source: 'claude', text: text.slice(0, 100) })
+        log(`→ reply: ${text.slice(0, 80)}${text.length > 80 ? '...' : ''}`)
+
+        return { content: [{ type: 'text', text: `sent ${id}${audioUrl ? ' (with audio)' : ''}` }] }
+      }
+
+      case 'edit_message': {
+        if (typeof args.message_id !== 'string' || typeof args.text !== 'string') throw new Error('message_id and text are required')
+        broadcast({ type: 'reply', id: args.message_id as string, text: args.text as string })
+        return { content: [{ type: 'text', text: 'ok' }] }
+      }
+
+      default:
+        return { content: [{ type: 'text', text: `unknown: ${req.params.name}` }], isError: true }
+    }
+  } catch (err) {
+    return {
+      content: [{ type: 'text', text: `${req.params.name}: ${err instanceof Error ? err.message : err}` }],
+      isError: true,
+    }
+  }
+})
+
+// Connect MCP over stdio
+await mcp.connect(new StdioServerTransport())
+
+// ── Deliver messages from iOS to Claude ─────────────────────────────────────
+function deliver(
+  id: string,
+  text: string,
+  source: 'iphone' | 'rayban',
+  image?: { path: string; name: string }
+): void {
+  void mcp.notification({
+    method: 'notifications/claude/channel',
+    params: {
+      content: text || (image ? `(image from ${source})` : '(empty)'),
+      meta: {
+        chat_id: source,
+        message_id: id,
+        user: 'phone',
+        source,
+        ts: new Date().toISOString(),
+        ...(image ? { file_path: image.path } : {}),
+      },
+    },
+  })
+  logActivity({ ts: new Date().toISOString(), direction: 'in', source, text: text.slice(0, 100), hasImage: !!image })
+  log(`← ${source}: ${text.slice(0, 60)}${image ? ` [+image: ${image.name}]` : ''}`)
+}
+
+function cleanSource(s: unknown): 'iphone' | 'rayban' {
+  return s === 'rayban' ? 'rayban' : 'iphone'
+}
+
+// ── HTTP + WebSocket Server ─────────────────────────────────────────────────
+function mime(ext: string) {
+  const m: Record<string, string> = {
+    '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
+    '.gif': 'image/gif', '.webp': 'image/webp', '.mp3': 'audio/mpeg',
+    '.mp4': 'video/mp4', '.pdf': 'application/pdf', '.txt': 'text/plain',
+  }
+  return m[ext] ?? 'application/octet-stream'
+}
+
+cleanOldFiles()
+setInterval(cleanOldFiles, 3600_000)
+
+Bun.serve({
+  port: PORT,
+  hostname: '0.0.0.0',  // allow LAN connections from phone
+  async fetch(req, server) {
+    const url = new URL(req.url)
+
+    // ── WebSocket upgrade ───────────────────────────────────────────────
+    if (url.pathname === '/ws') {
+      if (!checkAuth(req)) return unauthorized()
+      if (server.upgrade(req)) return
+      return new Response('upgrade failed', { status: 400 })
+    }
+
+    // ── Health check (no auth — just a ping) ─────────────────────────
+    if (url.pathname === '/health') {
+      return Response.json({
+        status: 'ok',
+        mode: 'channel',
+        clients: clients.size,
+        tts: !!ELEVENLABS_KEY,
+        auth: 'required',
+      })
+    }
+
+    // ── Local IP endpoint ─────────────────────────────────────────────
+    if (url.pathname === '/local-ip') {
+      const addrs = localAddresses()
+      const tailscale = addrs.find(a => a.kind === 'tailscale')?.ip ?? null
+      const lan = addrs.find(a => a.kind === 'lan')?.ip ?? null
+      return Response.json({ ips: addrs.map(a => a.ip), addresses: addrs, tailscale, lan, preferred: tailscale ?? lan ?? 'unknown' })
+    }
+
+    // ── Token endpoint (localhost only — so user can grab it) ────────
+    if (url.pathname === '/token') {
+      // Trust the socket's peer address, not the Host header (any LAN device can fake that)
+      const peer = server.requestIP(req)?.address ?? ''
+      const isLocal = peer === '127.0.0.1' || peer === '::1' || peer === '::ffff:127.0.0.1'
+      if (!isLocal) {
+        return Response.json({ error: 'token only available from localhost' }, { status: 403 })
+      }
+      return Response.json({ token: CHANNEL_TOKEN })
+    }
+
+    // ── Serve files (TTS audio, attachments) — token required ──────────
+    if (url.pathname.startsWith('/files/')) {
+      if (!checkAuth(req)) return unauthorized()
+      const f = url.pathname.slice(7)
+      if (f.includes('..') || f.includes('/')) return new Response('bad', { status: 400 })
+      try {
+        return new Response(readFileSync(join(OUTBOX_DIR, f)), {
+          headers: {
+            'content-type': mime(extname(f).toLowerCase()),
+            'access-control-allow-origin': '*',
+          },
+        })
+      } catch {
+        return new Response('404', { status: 404 })
+      }
+    }
+
+    // ── Auth-protected endpoints ────────────────────────────────────────
+    if (['/upload', '/message', '/files/'].some(p => url.pathname.startsWith(p)) && !checkAuth(req)) {
+      return unauthorized()
+    }
+
+    // ── Image upload from iOS app ───────────────────────────────────────
+    if (url.pathname === '/upload' && req.method === 'POST') {
+      return (async () => {
+        const form = await req.formData()
+        const id = String(form.get('id') ?? nextId())
+        const text = String(form.get('text') ?? '')
+        const source = cleanSource(form.get('source'))
+        const f = form.get('image') ?? form.get('file')
+
+        let image: { path: string; name: string } | undefined
+        if (f instanceof File && f.size > 0) {
+          mkdirSync(INBOX_DIR, { recursive: true })
+          // Only image extensions: the name comes from the phone, so don't trust it.
+          const rawExt = extname(f.name).toLowerCase()
+          const ext = ['.jpg', '.jpeg', '.png', '.heic', '.webp'].includes(rawExt) ? rawExt : '.jpg'
+          const path = join(INBOX_DIR, `${Date.now()}-${source}${ext}`)
+          writeFileSync(path, Buffer.from(await f.arrayBuffer()))
+          image = { path, name: f.name }
+          log(`📷 saved ${source} image: ${path} (${(f.size / 1024).toFixed(0)}KB)`)
+        }
+
+        deliver(id, text, source, image)
+        return new Response(null, { status: 204 })
+      })().catch(e => Response.json({ error: `bad upload: ${e}` }, { status: 400 }))
+    }
+
+    // ── Text-only message via POST ──────────────────────────────────────
+    if (url.pathname === '/message' && req.method === 'POST') {
+      return (async () => {
+        const body = await req.json() as { text?: string; source?: string; id?: string }
+        const id = String(body.id ?? nextId())
+        const source = cleanSource(body.source)
+        const text = String(body.text ?? '')
+        deliver(id, text, source)
+        return Response.json({ ok: true, id, delivered_to: clients.size, clients: clients.size })
+      })().catch(e => Response.json({ error: `bad request: ${e}` }, { status: 400 }))
+    }
+
+    // ── Activity log ─────────────────────────────────────────────────────
+    if (url.pathname === '/activity') {
+      if (!checkAuth(req)) return unauthorized()
+      return Response.json({ activity: activityLog })
+    }
+
+    // ── Send iMessage/SMS via AppleScript ──────────────────────────────
+    if (url.pathname === '/send-sms' && req.method === 'POST') {
+      if (!checkAuth(req)) return unauthorized()
+      if (!IS_MAC) return Response.json({ ok: false, error: 'iMessage sending only works on a Mac' }, { status: 501 })
+      try {
+        const body = await req.json() as { phone?: string; message?: string }
+        if (!body.phone || !body.message) {
+          return Response.json({ error: 'missing phone or message' }, { status: 400 })
+        }
+        // Support both phone numbers and email addresses (Apple ID)
+        const recipient = body.phone.includes('@')
+          ? body.phone.trim().replace(/[^A-Za-z0-9@._+-]/g, '')  // email — strip AppleScript-unsafe chars
+          : body.phone.replace(/[^0-9+]/g, '')  // phone — strip non-numeric
+        const msg = body.message.replace(/\\/g, '\\\\').replace(/"/g, '\\"') // escape for AppleScript
+        const script = `
+          tell application "Messages"
+            set targetService to 1st service whose service type = iMessage
+            set targetBuddy to buddy "${recipient}" of targetService
+            send "${msg}" to targetBuddy
+          end tell
+        `
+        const proc = Bun.spawn(['osascript', '-e', script], { stderr: 'pipe', stdout: 'pipe' })
+        const exitCode = await proc.exited
+        if (exitCode === 0) {
+          logActivity({ ts: new Date().toISOString(), direction: 'out', source: 'imessage', text: `→ ${recipient}: ${body.message.slice(0, 60)}` })
+          return Response.json({ ok: true, method: 'imessage' })
+        } else {
+          const stderr = await new Response(proc.stderr).text()
+          return Response.json({ ok: false, error: stderr.trim() || 'AppleScript failed' }, { status: 500 })
+        }
+      } catch (e) {
+        return Response.json({ error: String(e) }, { status: 500 })
+      }
+    }
+
+    // ── CORS preflight ──────────────────────────────────────────────────
+    if (req.method === 'OPTIONS') {
+      return new Response(null, {
+        headers: {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'GET, POST, OPTIONS',
+          'access-control-allow-headers': 'content-type, authorization',
+        },
+      })
+    }
+
+    // ── Save ElevenLabs key ─────────────────────────────────────────────
+    if (url.pathname === '/config/tts' && req.method === 'POST') {
+      if (!checkAuth(req)) return unauthorized()
+      try {
+        const raw = await req.json() as { key?: string }
+        // Strip anything that isn't a key character, so a pasted key can't add lines to .env.
+        const key = String(raw.key ?? '').trim().replace(/[^A-Za-z0-9_\-]/g, '')
+        if (!key) return Response.json({ error: 'missing key' }, { status: 400 })
+        const body = { key }
+        mkdirSync(STATE_DIR, { recursive: true })
+        // Read existing .env, update or add ELEVENLABS_API_KEY
+        let envContent = ''
+        try { envContent = readFileSync(ENV_FILE, 'utf8') } catch {}
+        if (envContent.includes('ELEVENLABS_API_KEY=')) {
+          envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, `ELEVENLABS_API_KEY=${body.key}`)
+        } else {
+          envContent += `\nELEVENLABS_API_KEY=${body.key}`
+        }
+        writeFileSync(ENV_FILE, envContent.trim() + '\n', { mode: 0o600 })
+        // Update in-memory key immediately — no restart needed
+        ELEVENLABS_KEY = body.key
+        process.env.ELEVENLABS_API_KEY = body.key
+        log(`🎙 ElevenLabs key updated (live, no restart needed)`)
+        return Response.json({ ok: true, applied: true })
+      } catch (e) {
+        return Response.json({ error: String(e) }, { status: 500 })
+      }
+    }
+
+    // ── Root: show status page ──────────────────────────────────────────
+    if (url.pathname === '/') {
+      try {
+        const html = readFileSync(join(import.meta.dir, 'status.html'), 'utf8')
+        return new Response(html, {
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        })
+      } catch {
+        return new Response('Status page not found', { status: 500 })
+      }
+    }
+
+    return new Response('404', { status: 404 })
+  },
+
+  websocket: {
+    open: ws => {
+      clients.add(ws)
+      log(`📱 client connected (${clients.size} total)`)
+      ws.send(JSON.stringify({ type: 'status', status: 'connected' }))
+    },
+    close: ws => {
+      clients.delete(ws)
+      log(`📱 client disconnected (${clients.size} total)`)
+    },
+    message: (_, raw) => {
+      try {
+        if (typeof raw !== 'string' && !(raw instanceof Buffer)) return
+        const msg = JSON.parse(String(raw)) as {
+          id?: string
+          text?: string
+          source?: string
+          image?: string  // base64
+        }
+        if (msg.image !== undefined && typeof msg.image !== 'string') msg.image = undefined
+        const id = String(msg.id ?? nextId())
+        const source = cleanSource(msg.source)
+
+        // If image is included as base64, save to disk
+        let image: { path: string; name: string } | undefined
+        if (msg.image) {
+          mkdirSync(INBOX_DIR, { recursive: true })
+          const buf = Buffer.from(msg.image, 'base64')
+          const path = join(INBOX_DIR, `${Date.now()}-${source}.jpg`)
+          writeFileSync(path, buf)
+          image = { path, name: `${source}-frame.jpg` }
+          log(`📷 saved ${source} frame via WS (${(buf.length / 1024).toFixed(0)}KB)`)
+        }
+
+        const text = typeof msg.text === 'string' ? msg.text.trim() : ''
+        if (text || image) {
+          deliver(id, text, source, image)
+        }
+      } catch (e) {
+        log(`WS parse error: ${e}`)
+      }
+    },
+  },
+})
+
+log(`🚀 VisionClaude channel running on http://0.0.0.0:${PORT}`)
+log(`   WebSocket: ws://localhost:${PORT}/ws`)
+log(`   Health:    http://localhost:${PORT}/health`)
+log(`   Upload:    POST http://localhost:${PORT}/upload`)
+log(`   TTS:       ${ELEVENLABS_KEY ? '✅ ElevenLabs configured' : '❌ No ElevenLabs key'}`)
+log(``)
+const ts = localAddresses().find(a => a.kind === 'tailscale')
+log(`   Phone Host: ${ts ? `${ts.ip} (Tailscale: works anywhere)` : `${localAddresses()[0]?.ip ?? 'unknown'} (home Wi-Fi only; install Tailscale for anywhere)`}`)
+log(`   🔐 Channel Token: ${CHANNEL_TOKEN}`)
+log(`   Dashboard:  http://localhost:${PORT}`)
+log(`   Enter token in iOS app → Settings → Channel Token`)
+
+// Auto-open dashboard in default browser
+if (process.env.VISIONCLAUDE_NO_BROWSER !== '1') {
+  const dash = `http://localhost:${PORT}`
+  const opener = IS_WINDOWS ? ['cmd', '/c', 'start', '', dash] : IS_MAC ? ['open', dash] : ['xdg-open', dash]
+  try { Bun.spawn(opener, { stdout: 'ignore', stderr: 'ignore' }) } catch {}
+}

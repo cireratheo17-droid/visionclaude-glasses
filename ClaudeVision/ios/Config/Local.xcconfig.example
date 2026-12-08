@@ -1,0 +1,12 @@
+// Copy to Local.xcconfig (or let ./setup.sh write it). Git ignores Local.xcconfig.
+
+// Your Apple Team ID: Xcode > Settings > Accounts > your team, or
+// developer.apple.com/account > Membership details. 10 characters.
+DEVELOPMENT_TEAM = ABCDE12345
+
+// Must be unique to you, e.g. com.yourname.visionclaude
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.visionclaude
+
+// Paid Apple Developer Program team? Turn on Wi-Fi video:
+// VC_WIFI_STREAMING = YES
+// CODE_SIGN_ENTITLEMENTS = ClaudeVision/ClaudeVision-WiFi.entitlements

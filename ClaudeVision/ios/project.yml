@@ -1,0 +1,46 @@
+name: ClaudeVision
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.2"
+  xcodeVersion: "26.4"
+
+# Your Team ID, bundle ID and Wi-Fi option live in Config/Local.xcconfig
+# (created by ./setup.sh, ignored by git). Defaults are in Config/Base.xcconfig.
+configFiles:
+  Debug: Config/Base.xcconfig
+  Release: Config/Base.xcconfig
+
+packages:
+  meta-wearables-dat-ios:
+    url: https://github.com/meta/meta-wearables-dat-ios
+    exactVersion: "1.1.0"
+
+targets:
+  ClaudeVision:
+    type: application
+    platform: iOS
+    sources:
+      - ClaudeVision
+    dependencies:
+      - package: meta-wearables-dat-ios
+        product: MWDATCore
+      - package: meta-wearables-dat-ios
+        product: MWDATCamera
+    settings:
+      base:
+        INFOPLIST_FILE: ClaudeVision/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+schemes:
+  ClaudeVision:
+    build:
+      targets:
+        ClaudeVision: all
+    run:
+      config: Debug

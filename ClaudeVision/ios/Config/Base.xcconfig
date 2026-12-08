@@ -1,0 +1,20 @@
+// Defaults. Don't put your own values here: run ./setup.sh, or copy
+// Local.xcconfig.example to Local.xcconfig and edit that (git ignores it).
+
+DEVELOPMENT_TEAM =
+PRODUCT_BUNDLE_IDENTIFIER = com.example.visionclaude
+
+// NO  = Bluetooth Classic video. Works with a free Apple ID (Personal Team).
+// YES = Wi-Fi video (higher quality). Needs a paid Apple Developer Program team,
+//       because Apple only grants the Hotspot + Wi-Fi Info capabilities to paid teams.
+VC_WIFI_STREAMING = NO
+CODE_SIGN_ENTITLEMENTS = ClaudeVision/ClaudeVision.entitlements
+CODE_SIGN_STYLE = Automatic
+
+#include? "Local.xcconfig"
+
+// Derived from VC_WIFI_STREAMING (after Local.xcconfig, so your choice wins). Info.plist lists this
+// Bonjour service: "_bonjour._tcp" turns on Meta's Wi-Fi video; the duplicate "_http._tcp" is a no-op.
+VC_BONJOUR_YES = _bonjour._tcp
+VC_BONJOUR_NO = _http._tcp
+VC_WIFI_BONJOUR_SERVICE = $(VC_BONJOUR_$(VC_WIFI_STREAMING))
